@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ladocs: command-line client for La Suite Docs (https://github.com/suitenumerique/docs)
 # Config from ~/.config/lasuite-docs/auth.env, tokens from token.json next to it.
-# https://github.com/MashdorDev/ladocs
+# https://github.com/MashdorDev/ladocs-cli
 
 set -euo pipefail
 # Exit code for failures that were already explained on stderr (a 404, an

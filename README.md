@@ -1,4 +1,4 @@
-# ladocs
+# ladocs-cli
 
 A command-line client for [La Suite Docs](https://github.com/suitenumerique/docs). Search, read, create, update, move and trash documents from a shell, with markdown in and out. One bash script; needs `bash`, `curl` and `jq`.
 
@@ -16,10 +16,10 @@ Output is tab-separated so it pipes: `ladocs search foo | head -1 | cut -f1`.
 ## Install
 
 ```bash
-git clone https://github.com/MashdorDev/ladocs
-ln -s "$PWD/ladocs/ladocs" ~/.local/bin/ladocs
+git clone https://github.com/MashdorDev/ladocs-cli
+ln -s "$PWD/ladocs-cli/ladocs" ~/.local/bin/ladocs
 mkdir -p ~/.config/lasuite-docs
-cp ladocs/auth.env.example ~/.config/lasuite-docs/auth.env
+cp ladocs-cli/auth.env.example ~/.config/lasuite-docs/auth.env
 chmod 600 ~/.config/lasuite-docs/auth.env   # then fill it in
 ladocs login
 ```
