@@ -1,0 +1,644 @@
+#!/usr/bin/env bash
+# ladocs: command-line client for La Suite Docs (https://github.com/suitenumerique/docs)
+# Config from ~/.config/lasuite-docs/auth.env, tokens from token.json next to it.
+# https://github.com/MashdorDev/ladocs
+
+set -euo pipefail
+# Exit code for failures that were already explained on stderr (a 404, an
+# expired sign-in), so a caller can tell them apart from a crash.
+: "${LADOCS_HANDLED_EXIT:=3}"
+
+AUTH_FILE="${LADOCS_AUTH_FILE:-$HOME/.config/lasuite-docs/auth.env}"
+# Docs' resource-server API. It takes an OIDC access token as a Bearer, and
+# only for the actions listed in EXTERNAL_API in the server's .env.
+# BASE and CREATE_URL are set after the auth file is read, from LADOCS_URL, so
+# one auth file per Docs instance is enough to switch between them.
+# create-for-owner is the one endpoint outside it: server-to-server token.
+
+usage() {
+  cat <<'EOF'
+ladocs: La Suite Docs CLI
+
+  ladocs login                         sign in with the OIDC device flow: open the
+                                       printed URL and approve. Tokens renew
+                                       themselves after that.
+  ladocs me                            print current user info
+  ladocs ls [PARENT_ID]                list root docs (or children of PARENT_ID)
+  ladocs tree PARENT_ID                print full subtree as id<TAB>depth<TAB>title
+  ladocs search QUERY                  search by title, prints id<TAB>title
+  ladocs read DOC_ID                   print doc as markdown
+  ladocs create TITLE [PARENT_ID]      create doc; reads markdown from stdin
+                                       (if PARENT_ID given, also moves under it)
+  ladocs update DOC_ID                 replace doc content in place from markdown
+                                       on stdin (same id + URL). Needs a Docs build
+                                       with PUT /documents/{id}/content/ (see
+                                       README). Reads the doc back afterwards and
+                                       fails if the words differ.
+  ladocs move DOC_ID PARENT_ID         move DOC_ID under PARENT_ID
+  ladocs rename DOC_ID "NEW TITLE"     rename
+  ladocs trash DOC_ID                  trash (soft delete)
+  ladocs restore DOC_ID [VERSION_ID]   restore from trash, or roll the content
+                                       back to VERSION_ID (SSHes to the Docs host,
+                                       needs LADOCS_SSH_HOST)
+  ladocs versions DOC_ID               list saved versions, newest first:
+                                       version_id<TAB>time<TAB>author (6.x needs
+                                       LADOCS_SSH_HOST)
+  ladocs url DOC_ID                    print web URL for the doc
+  ladocs raw METHOD PATH [BODY]        escape hatch: raw call to the external API
+
+Config comes from $LADOCS_AUTH_FILE (default: ~/.config/lasuite-docs/auth.env),
+then the environment:
+  LADOCS_URL           your Docs instance, e.g. https://docs.example.com
+  LADOCS_OIDC_ISSUER   the OIDC provider Docs signs in with, e.g. https://auth.example.com
+  LADOCS_CLIENT_ID     an OIDC client with the device flow enabled
+  LADOCS_CLIENT_SECRET its secret (Docs introspects with the same client)
+  LASUITE_S2S_TOKEN    only needed by 'create' (create-for-owner)
+  LADOCS_SSH_HOST      only for 'versions' and 'restore DOC VERSION', e.g. root@docs-host
+  LADOCS_SSH_KEY       optional SSH key for that host
+  LADOCS_BACKEND_CONTAINER  backend container name (default: lasuite-backend)
+Tokens live in $LADOCS_TOKEN_FILE (default: token.json next to auth.env).
+EOF
+}
+
+[[ $# -eq 0 ]] && { usage; exit 1; }
+
+# The file is the normal case, but a container is handed these in its
+# environment and writing them to disk first would only widen where they live.
+if [[ -r "$AUTH_FILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$AUTH_FILE"
+fi
+
+LADOCS_BACKEND_CONTAINER="${LADOCS_BACKEND_CONTAINER:-lasuite-backend}"
+for v in LADOCS_URL LADOCS_OIDC_ISSUER LADOCS_CLIENT_ID LADOCS_CLIENT_SECRET; do
+  if [[ -z "${!v:-}" ]]; then
+    echo "ladocs: $v is not set (looked in $AUTH_FILE, then the environment)" >&2
+    exit 2
+  fi
+done
+LADOCS_URL="${LADOCS_URL%/}"
+LADOCS_OIDC_ISSUER="${LADOCS_OIDC_ISSUER%/}"
+BASE="$LADOCS_URL/external_api/v1.0"
+CREATE_URL="$LADOCS_URL/api/v1.0/documents/create-for-owner/"
+# Docs introspects these tokens with its own OIDC client, and some providers
+# (Pocket ID) only let a client introspect its own tokens, so this is meant to
+# be the same confidential client Docs uses. Credentials go both as HTTP Basic
+# and as client_id in the body: Pocket ID rejects Basic alone on the device
+# endpoints with "client_id mismatch".
+client_auth=(-u "$LADOCS_CLIENT_ID:$LADOCS_CLIENT_SECRET" -d "client_id=$LADOCS_CLIENT_ID")
+TOKEN_FILE="${LADOCS_TOKEN_FILE:-$(dirname "$AUTH_FILE")/token.json}"
+
+# ---- auth: OAuth device flow against the OIDC provider, Bearer tokens to Docs ----
+# `ladocs login` runs the device flow once; after that the refresh token keeps
+# the access token current. Providers that rotate refresh tokens on every use
+# make this racy, so refreshing happens under a lock: two parallel calls
+# spending the same refresh token would leave one of them, and the file, with
+# a dead one.
+
+_now() { date +%s; }
+
+_lock() {
+  local lock="$TOKEN_FILE.lock" i
+  for ((i = 0; i < 300; i++)); do
+    if mkdir "$lock" 2>/dev/null; then return 0; fi
+    # A lock older than a minute belongs to a process that died mid-refresh.
+    if [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then rmdir "$lock" 2>/dev/null || true; fi
+    sleep 0.1
+  done
+  echo "ladocs: timed out waiting for $lock" >&2
+  return 1
+}
+_unlock() { rmdir "$TOKEN_FILE.lock" 2>/dev/null || true; }
+
+# $1 = token endpoint response. Writes atomically; keeps the old refresh token
+# if the response did not carry a new one.
+_save_tokens() {
+  local resp="$1" token_endpoint="$2" old_rt="" tmp
+  jq -e '.access_token' >/dev/null 2>&1 <<<"$resp" || return 1
+  [[ -r "$TOKEN_FILE" ]] && old_rt=$(jq -r '.refresh_token // ""' "$TOKEN_FILE")
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  tmp=$(mktemp "$TOKEN_FILE.XXXXXX")
+  chmod 600 "$tmp"
+  jq --argjson now "$(_now)" --arg rt "$old_rt" --arg te "$token_endpoint" \
+    '{access_token, refresh_token: (.refresh_token // $rt), expires_at: ($now + (.expires_in // 300)), token_endpoint: $te}' \
+    <<<"$resp" >"$tmp"
+  mv -f "$tmp" "$TOKEN_FILE"
+}
+
+_refresh() {
+  local rt te resp
+  rt=$(jq -r '.refresh_token // empty' "$TOKEN_FILE")
+  te=$(jq -r '.token_endpoint // empty' "$TOKEN_FILE")
+  [[ -n "$rt" && -n "$te" ]] || return 1
+  resp=$(curl -sS --max-time 30 -X POST "$te" \
+    -d grant_type=refresh_token "${client_auth[@]}" --data-urlencode "refresh_token=$rt") || return 1
+  _save_tokens "$resp" "$te"
+}
+
+# Prints a valid access token. $1, when given, is a token the server just
+# rejected: refresh even if it has not reached its expiry yet.
+_access_token() {
+  local rejected="${1:-}" tok exp
+  if [[ ! -r "$TOKEN_FILE" ]]; then
+    echo "ladocs: not signed in. Run: ladocs login" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  tok=$(jq -r '.access_token // ""' "$TOKEN_FILE"); exp=$(jq -r '.expires_at // 0' "$TOKEN_FILE")
+  if [[ -n "$tok" && "$tok" != "$rejected" && "$exp" -gt $(($(_now) + 60)) ]]; then
+    printf '%s' "$tok"; return 0
+  fi
+  _lock || return 1
+  # Another process may have refreshed while this one waited for the lock.
+  tok=$(jq -r '.access_token // ""' "$TOKEN_FILE"); exp=$(jq -r '.expires_at // 0' "$TOKEN_FILE")
+  if [[ -n "$tok" && "$tok" != "$rejected" && "$exp" -gt $(($(_now) + 60)) ]]; then
+    _unlock; printf '%s' "$tok"; return 0
+  fi
+  if ! _refresh; then
+    _unlock
+    echo "ladocs: the sign-in has expired or was revoked. Run: ladocs login" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  _unlock
+  jq -r '.access_token' "$TOKEN_FILE"
+}
+
+# ---- helpers ----
+# A 4xx here is La Suite answering, not this script crashing: a doc id that does
+# not exist, a revoked sign-in. So the code is split off the body, the reason
+# printed, and LADOCS_HANDLED_EXIT returned, instead of curl -f's bare exit 22.
+# A 401 gets one retry with a refreshed token: a token can be revoked or cut
+# short before the expiry we recorded.
+_send() {  # $1 = token, rest = curl args; prints body then a line with the code
+  local tok="$1"; shift
+  curl -sS --max-time 60 -H "Authorization: Bearer $tok" "$@" -w $'\n%{http_code}'
+}
+
+_req() {
+  local what="$1"; shift
+  local tok out code
+  tok=$(_access_token) || return $?
+  out=$(_send "$tok" "$@") || return 1
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  if [[ "$code" == 401 ]]; then
+    tok=$(_access_token "$tok") || return $?
+    out=$(_send "$tok" "$@") || return 1
+    code=${out##*$'\n'}; out=${out%$'\n'*}
+  fi
+  # The API throttles bursts (tree on a big parent hits it); back off and retry.
+  local wait=2
+  while [[ "$code" == 429 && $wait -le 32 ]]; do
+    sleep "$wait"; wait=$((wait * 2))
+    out=$(_send "$tok" "$@") || return 1
+    code=${out##*$'\n'}; out=${out%$'\n'*}
+  done
+  if [[ "$code" != 2* ]]; then
+    echo "ladocs: HTTP $code on $what" >&2
+    # impress puts the reason in .detail; anything non-JSON (a Cloudflare page,
+    # an HTML login redirect) falls through to the raw first lines.
+    jq -r '.detail // .message // empty' <<<"$out" 2>/dev/null >&2 || head -c 300 <<<"$out" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  printf '%s\n' "$out"
+}
+
+# Request bodies go through a file, never a curl argument: Git Bash on Windows
+# re-encodes argv to the ANSI code page, so any non-ASCII (an em dash) reached
+# the server as cp1252 and Docs rejected the JSON. A file, not stdin, because
+# _req resends the same args after a 401. The dir is made here, at top level,
+# since _bodyfile runs inside $(...) and a trap set there would fire at once.
+_BODY_DIR=$(mktemp -d)
+trap 'rm -rf "$_BODY_DIR"' EXIT
+_bodyfile() {
+  local f; f=$(mktemp "$_BODY_DIR/body.XXXXXX")
+  printf '%s' "$1" > "$f"
+  printf '%s' "$f"
+}
+api_get()    { _req "GET $1"    "$BASE$1"; }
+api_post()   { _req "POST $1"   -H "Content-Type: application/json" -X POST "$BASE$1" --data-binary "@$(_bodyfile "$2")"; }
+api_patch()  { _req "PATCH $1"  -H "Content-Type: application/json" -X PATCH "$BASE$1" --data-binary "@$(_bodyfile "$2")"; }
+api_put()    { _req "PUT $1"    -H "Content-Type: application/json" -X PUT "$BASE$1" --data-binary "@$(_bodyfile "$2")"; }
+api_delete() { _req "DELETE $1" -X DELETE "$BASE$1"; }
+api_create_for_owner() {
+  if [[ -z "${LASUITE_S2S_TOKEN:-}" ]]; then
+    echo "ladocs: create needs LASUITE_S2S_TOKEN (the server-to-server token) in $AUTH_FILE" >&2
+    return 2
+  fi
+  local out code
+  out=$(curl -sS --max-time 60 -H "Authorization: Bearer $LASUITE_S2S_TOKEN" -H "Content-Type: application/json" \
+    -X POST "$CREATE_URL" --data-binary @- -w $'\n%{http_code}' <<<"$1") || return 1
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  if [[ "$code" != 2* ]]; then
+    echo "ladocs: HTTP $code on POST create-for-owner" >&2
+    jq -r '.detail // .message // empty' <<<"$out" 2>/dev/null >&2 || head -c 300 <<<"$out" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  printf '%s\n' "$out"
+}
+
+# Printed when the SSH host does not answer: if it sits on a tailnet, the
+# usual cause is the client being stopped, logged out or not yet approved,
+# and an unapproved node still shows its 100.x address.
+ts_diag() {
+  local ts=""
+  if command -v tailscale >/dev/null 2>&1; then
+    ts=tailscale
+  elif [[ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]]; then
+    ts=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+  else
+    return
+  fi
+  echo "  tailscale reports:"
+  "$ts" status 2>&1 | head -3 | sed 's/^/    /' || true
+}
+
+# ---- commands ----
+# OAuth 2.0 device authorization grant (RFC 8628). Prints the URL and code on
+# stderr, polls until approved, stores the tokens. Works over SSH and inside the
+# API container, because nothing here needs a browser on this machine.
+cmd_login() {
+  local disco dev_ep tok_ep resp device_code interval expires_in deadline poll err rc
+  disco=$(curl -sS --max-time 30 "$LADOCS_OIDC_ISSUER/.well-known/openid-configuration")
+  dev_ep=$(jq -r '.device_authorization_endpoint // empty' <<<"$disco")
+  tok_ep=$(jq -r '.token_endpoint // empty' <<<"$disco")
+  if [[ -z "$dev_ep" || -z "$tok_ep" ]]; then
+    echo "ladocs login: $LADOCS_OIDC_ISSUER does not advertise a device authorization endpoint" >&2
+    return 1
+  fi
+  resp=$(curl -sS --max-time 30 -X POST "$dev_ep" "${client_auth[@]}" \
+    --data-urlencode "scope=openid email profile offline_access")
+  device_code=$(jq -r '.device_code // empty' <<<"$resp")
+  if [[ -z "$device_code" ]]; then
+    echo "ladocs login: device authorization refused:" >&2
+    jq -r '.error_description // .error // .' <<<"$resp" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  interval=$(jq -r '.interval // 5' <<<"$resp"); expires_in=$(jq -r '.expires_in // 600' <<<"$resp")
+  {
+    echo "Open:  $(jq -r '.verification_uri_complete // .verification_uri' <<<"$resp")"
+    echo "Code:  $(jq -r '.user_code' <<<"$resp")"
+    echo "Waiting for approval (expires in $((expires_in / 60)) min)..."
+  } >&2
+  deadline=$(($(_now) + expires_in))
+  while (($(_now) < deadline)); do
+    sleep "$interval"
+    poll=$(curl -sS --max-time 30 -X POST "$tok_ep" \
+      -d "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
+      "${client_auth[@]}" --data-urlencode "device_code=$device_code") || continue
+    if jq -e '.access_token' >/dev/null 2>&1 <<<"$poll"; then
+      _lock || return 1
+      rc=0; _save_tokens "$poll" "$tok_ep" || rc=$?
+      _unlock
+      ((rc == 0)) || return 1
+      echo "Signed in. Tokens in $TOKEN_FILE" >&2
+      cmd_me
+      return 0
+    fi
+    err=$(jq -r '.error // empty' <<<"$poll")
+    case "$err" in
+      authorization_pending) ;;
+      slow_down) interval=$((interval + 5)) ;;
+      *) echo "ladocs login: ${err:-unexpected response}: $(jq -r '.error_description // empty' <<<"$poll")" >&2
+         return "$LADOCS_HANDLED_EXIT" ;;
+    esac
+  done
+  echo "ladocs login: the code expired before it was approved" >&2
+  return "$LADOCS_HANDLED_EXIT"
+}
+
+cmd_me() {
+  api_get /users/me/ | jq -r '"\(.email)\t\(.id)\t\(.full_name // "")"'
+}
+
+# List endpoints page at 20; walk every page and print the results one per line.
+api_get_all() {
+  local sep='?' page=1 body
+  [[ "$1" == *\?* ]] && sep='&'
+  while :; do
+    body=$(api_get "$1${sep}page=$page")
+    jq -c '.results[]' <<<"$body"
+    [[ $(jq -r '.next // empty' <<<"$body") ]] || break
+    page=$((page + 1))
+  done
+}
+
+cmd_ls() {
+  local path
+  if [[ $# -eq 0 ]]; then
+    path="/documents/"
+  else
+    path="/documents/$1/children/"
+  fi
+  api_get_all "$path" | jq -r '"\(.id)\t\(.numchild)\t\(.title // "(no title)")"'
+}
+
+cmd_tree() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs tree PARENT_ID" >&2; exit 1; }
+  # /tree/ returns the ancestors and their siblings, not descendants, so walk children.
+  api_get "/documents/$1/" | jq -r '"\(.id)\t1\t\(.title // "(no title)")"'
+  tree_walk "$1" 2
+}
+
+tree_walk() {
+  local id n title
+  while IFS=$'\t' read -r id n title; do
+    printf '%s\t%s\t%s\n' "$id" "$2" "$title"
+    if [[ "$n" -gt 0 ]]; then tree_walk "$id" $(($2 + 1)); fi
+  done < <(api_get_all "/documents/$1/children/" | jq -r '"\(.id)\t\(.numchild)\t\(.title // "(no title)")"')
+}
+
+cmd_search() {
+  [[ -z "${1:-}" ]] && { echo "usage: ladocs search QUERY" >&2; exit 1; }
+  local q
+  q=$(jq -rn --arg q "$1" '$q | @uri')
+  api_get_all "/documents/search/?q=$q" | jq -r '"\(.id)\t\(.title // "(no title)")"'
+}
+
+cmd_read() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs read DOC_ID" >&2; exit 1; }
+  api_get "/documents/$1/formatted-content/?content_format=markdown" | jq -r '.content // ""'
+}
+
+cmd_create() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs create TITLE [PARENT_ID]   (markdown on stdin)" >&2; exit 1; }
+  local title="$1" parent="${2:-}"
+  # Markdown stays in a file and reaches jq through --rawfile: as an --arg it
+  # counts against the argv limit, and a ~100KB page failed "Argument list too long".
+  local content_file
+  content_file=$(mktemp "$_BODY_DIR/content.XXXXXX")
+  cat > "$content_file"
+  # create-for-owner needs the owner's OIDC sub and email. Docs' users/me does
+  # not return the sub, so ask the provider's userinfo with the same token
+  # rather than keeping a copy of either in the config.
+  local tok userinfo_ep me body
+  tok=$(_access_token) || return $?
+  userinfo_ep=$(curl -sS --max-time 30 "$LADOCS_OIDC_ISSUER/.well-known/openid-configuration" | jq -r '.userinfo_endpoint // empty')
+  me=$(curl -sS --max-time 30 -H "Authorization: Bearer $tok" "$userinfo_ep")
+  if ! jq -e '.sub and .email' >/dev/null 2>&1 <<<"$me"; then
+    echo "ladocs create: could not read sub/email from $userinfo_ep" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  body=$(jq -n --arg t "$title" --rawfile c "$content_file" \
+    --arg s "$(jq -r '.sub' <<<"$me")" --arg e "$(jq -r '.email' <<<"$me")" \
+    '{title:$t, content:$c, sub:$s, email:$e}')
+  local doc_id
+  doc_id=$(api_create_for_owner "$body" | jq -r '.id // empty')
+  [[ -n "$doc_id" ]] || return "$LADOCS_HANDLED_EXIT"
+  if [[ -n "$parent" ]]; then
+    api_post "/documents/$doc_id/move/" "$(jq -n --arg p "$parent" '{target_document_id:$p}')" >/dev/null
+  fi
+  echo "$doc_id"
+}
+
+# Runs Python in the backend container's Django shell on the Docs host and
+# prints its output. `versions` on 6.x and a version `restore` come through
+# here: the REST API has no way to read a doc at an old version, and yhub's
+# rollback route needs an editor's session.
+_backend_shell() {  # $1 = DOC_ID, exported as LADOCS_DOC_ID; python source on stdin
+  local remote_cmd out
+  # The id lands inside the remote shell command, so it must be a bare UUID.
+  if [[ ! "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    echo "ladocs: '$1' is not a document id" >&2
+    return 1
+  fi
+  if [[ -z "${LADOCS_SSH_HOST:-}" ]]; then
+    echo "ladocs: this command runs on the Docs host over SSH; set LADOCS_SSH_HOST (e.g. root@docs-host)" >&2
+    return "$LADOCS_HANDLED_EXIT"
+  fi
+  local ssh_key=()
+  [[ -n "${LADOCS_SSH_KEY:-}" ]] && ssh_key=(-i "$LADOCS_SSH_KEY")
+  remote_cmd="docker exec -e LADOCS_DOC_ID='$1' -i ${LADOCS_BACKEND_CONTAINER} python manage.py shell"
+  if ! out=$(ssh ${ssh_key[@]+"${ssh_key[@]}"} -o ConnectTimeout=10 -o BatchMode=yes "$LADOCS_SSH_HOST" "$remote_cmd" 2>&1); then
+    echo "ladocs: SSH/docker exec to ${LADOCS_SSH_HOST} failed." >&2
+    if grep -qi "timed out\|no route to host\|network is unreachable" <<<"$out"; then
+      ts_diag >&2
+    fi
+    echo "$out" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# Words only: the markdown->Yjs->markdown round-trip renormalises blank lines,
+# list markers and escapes, so text compared byte for byte never matches.
+_words() { tr -cs '[:alnum:]' '\n' | grep -v '^$' || true; }
+# The converter also tags bare code fences (```text) and renumbers ordered
+# lists, so fence lines and list numbers are dropped before comparing. It drops
+# relative link targets too ([`X.md`](X.md) comes back as `X.md`), so only link
+# text is compared, and anything shaped like a tag (`<redacted>`), which it
+# strips even inside a code span.
+_norm_words() { sed -E 's/^[[:space:]]*```.*$//; s/^([[:space:]]*)[0-9]+\. /\1/; s/\]\([^)]*\)/]/g; s/<[^<>]*>//g' | _words; }
+
+# A live editor session holds the doc in its CRDT room and writes it back on
+# the next sync, so a write the backend accepted can still be gone seconds
+# later. Read back twice, a few seconds apart, and compare words.
+_verify_write() {  # $1 = DOC_ID, $2 = expected markdown
+  local want got i
+  want=$(_norm_words <<<"$2" | cksum)
+  for i in 1 2; do
+    sleep "${LADOCS_VERIFY_DELAY:-5}"
+    got=$(cmd_read "$1" | _norm_words | cksum)
+    if [[ "$got" != "$want" ]]; then
+      echo "ladocs: the write to $1 did not stick (read back differs on check $i)." >&2
+      echo "  Most likely the doc is open in an editor and its live session wrote its own copy back." >&2
+      echo "  Close the doc everywhere and run the update again." >&2
+      return "$LADOCS_HANDLED_EXIT"
+    fi
+  done
+}
+
+# 6.0 keeps the content in yhub. Prepended to the backend-shell scripts that
+# rewrite a doc: tombstones the current blocks and adds `new` (a Yjs update) in
+# the same room, so the history is kept and an open editor merges the change
+# instead of overwriting it. Imports stay inside, 5.x has neither module.
+_PY_YHUB_REPLACE='
+def yhub_replace(doc, new):
+    import base64, json
+    from pycrdt import Doc, XmlFragment, merge_updates
+    from core.services.yhub_services import YHubService
+    yhub = YHubService()
+    current = yhub.get_ydoc(doc)
+    if current is None:
+        yhub.create_ydoc(doc, new)
+        return
+    ydoc = Doc()
+    ydoc.apply_update(current)
+    fragment = ydoc.get("document-store", type=XmlFragment)
+    state = ydoc.get_state()
+    with ydoc.transaction():
+        while len(fragment.children):
+            del fragment.children[0]
+    update = merge_updates(ydoc.get_update(state), new)
+    yhub.request(
+        "patch",
+        yhub.build_url("ydoc", doc),
+        data=json.dumps({"update": base64.b64encode(update).decode()}),
+        headers={"Content-Type": "application/json"},
+    )
+'
+
+# PUT /documents/{id}/content/ (not in upstream Docs yet, see README): Docs
+# converts the markdown and merges it on yhub, the same delete-and-add patch
+# restore does below, so the history is kept and an open editor merges it.
+cmd_update() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs update DOC_ID   (markdown on stdin)" >&2; exit 1; }
+  local doc_id="$1" content content_file
+  if [[ ! "$doc_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    echo "ladocs update: '$doc_id' is not a document id" >&2
+    exit 1
+  fi
+  content=$(cat)
+  if [[ -z "$content" ]]; then
+    echo "ladocs update: refusing to write empty content to $doc_id (read nothing on stdin)" >&2
+    exit 1
+  fi
+  # Through a file into jq, not an argument: a big doc would hit ARG_MAX, and
+  # argv gets re-encoded on Windows.
+  content_file=$(mktemp "$_BODY_DIR/content.XXXXXX")
+  printf '%s' "$content" > "$content_file"
+  api_put "/documents/$doc_id/content/" "$(jq -n --rawfile c "$content_file" '{content:$c}')" >/dev/null || exit $?
+  _verify_write "$doc_id" "$content" || exit $?
+  echo "updated $doc_id (in place, id + URL preserved, read back and verified)"
+}
+
+cmd_move() {
+  [[ $# -lt 2 ]] && { echo "usage: ladocs move DOC_ID PARENT_ID" >&2; exit 1; }
+  api_post "/documents/$1/move/" "$(jq -n --arg p "$2" '{target_document_id:$p}')" | jq -r '.message // .'
+}
+
+cmd_rename() {
+  [[ $# -lt 2 ]] && { echo "usage: ladocs rename DOC_ID \"NEW TITLE\"" >&2; exit 1; }
+  api_patch "/documents/$1/" "$(jq -n --arg t "$2" '{title:$t}')" | jq -r '.title'
+}
+
+cmd_trash() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs trash DOC_ID" >&2; exit 1; }
+  api_delete "/documents/$1/" >/dev/null
+  echo "trashed $1"
+}
+
+cmd_restore() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs restore DOC_ID [VERSION_ID]" >&2; exit 1; }
+  if [[ $# -eq 1 ]]; then
+    api_post "/documents/$1/restore/" '{}' | jq -r '.message // .'
+    return
+  fi
+  # Version ids are S3 ids on 5.x and a unix-millisecond timestamp on 6.0: letters,
+  # digits and a few symbols. Checked because the id is pasted into the remote
+  # Python source.
+  local version_re='^[A-Za-z0-9._+=~-]+$'
+  if [[ ! "$2" =~ $version_re || ${#2} -gt 1024 ]]; then
+    echo "ladocs restore: '$2' does not look like a version id (see ladocs versions $1)" >&2
+    exit 1
+  fi
+  # 6.0: yhub's own rollback route needs an editor's session, the backend's admin
+  # token may only read history. So this reads the document as it stood at the
+  # end of the version (changeset, as the history panel's preview does), goes
+  # through BlockNote JSON to get fresh Yjs blocks, and writes those like an
+  # update: the replaced state stays in the history.
+  local out
+  out=$(_backend_shell "$1" <<PY
+import base64, json, os
+from core.models import Document
+from core.services.converter_services import Converter
+from core.services import mime_types
+$_PY_YHUB_REPLACE
+doc = Document.objects.get(pk=os.environ["LADOCS_DOC_ID"])
+version = "$2"
+if isinstance(getattr(Document, "content", None), property):
+    doc.content = doc.get_content_response(version_id=version)["Body"].read().decode("utf-8")
+    doc.save()
+else:
+    from core.services.yhub_services import YHubService
+    yhub = YHubService()
+    url = yhub.build_url("changeset", doc) + "?to=%d&ydoc=true" % int(version)
+    snapshot = yhub.request("get", url).json().get("ydoc")
+    if not snapshot:
+        raise SystemExit("ladocs: no document at version " + version)
+    # JSON is the BlockNote blocks; the wrapper has no BLOCKNOTE output of its own
+    blocks = Converter().convert(base64.b64decode(snapshot), mime_types.YJS, mime_types.JSON)
+    yhub_replace(doc, Converter().convert(json.dumps(blocks), mime_types.BLOCKNOTE, mime_types.YJS))
+print("LADOCS_OK", doc.id)
+PY
+) || exit 1
+  if ! grep -q "LADOCS_OK" <<<"$out"; then
+    echo "ladocs restore: did not confirm the rollback; backend said:" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+  echo "restored $1 to version $2 (the replaced content is kept as a new version)"
+}
+
+# 6.0 keeps the history in yhub: the activity timeline, grouped by the minute like
+# the editor's history panel, newest first; a version's id is when it ends (unix
+# ms). 5.x keeps it as the bucket's object versions, listed through the API,
+# which leaves out the current version and pages by version id.
+cmd_versions() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs versions DOC_ID" >&2; exit 1; }
+  local out
+  out=$(_backend_shell "$1" <<'PY'
+import os
+from core.models import Document
+if isinstance(getattr(Document, "content", None), property):
+    print("LADOCS_5X")
+else:
+    from datetime import datetime, timezone
+    from core.services.yhub_services import YHubService
+    doc = Document.objects.get(pk=os.environ["LADOCS_DOC_ID"])
+    yhub = YHubService()
+    url = yhub.build_url("activity", doc) + (
+        "?group=true&groupMaxGap=60000&groupMaxDuration=60000&groupExclude=system"
+    )
+    for entry in reversed(yhub.request("get", url).json()["activity"]):
+        at = datetime.fromtimestamp(entry["to"] / 1000, timezone.utc)
+        print("LADOCS_VER", entry["to"], at.isoformat(timespec="seconds"), entry.get("by") or "", sep="\t")
+PY
+) || exit 1
+  if ! grep -q '^LADOCS_5X' <<<"$out"; then
+    grep '^LADOCS_VER' <<<"$out" | cut -f2- | uniq
+    return
+  fi
+  local marker="" body
+  while :; do
+    body=$(api_get "/documents/$1/versions/${marker:+?version_id=$marker}")
+    jq -r '.versions[] | "\(.version_id)\t\(.last_modified)"' <<<"$body"
+    [[ $(jq -r '.is_truncated' <<<"$body") == true ]] || break
+    marker=$(jq -r '.next_version_id_marker' <<<"$body")
+  done
+}
+
+cmd_url() {
+  [[ $# -lt 1 ]] && { echo "usage: ladocs url DOC_ID" >&2; exit 1; }
+  echo "$LADOCS_URL/docs/$1/"
+}
+
+cmd_raw() {
+  [[ $# -lt 2 ]] && { echo "usage: ladocs raw METHOD PATH [BODY_JSON]" >&2; exit 1; }
+  local method="$1" path="$2" body="${3:-}"
+  if [[ -n "$body" ]]; then
+    _req "$method $path" -H "Content-Type: application/json" -X "$method" "$BASE$path" --data-binary "@$(_bodyfile "$body")"
+  else
+    _req "$method $path" -X "$method" "$BASE$path"
+  fi
+}
+
+# ---- dispatch ----
+sub="$1"; shift
+case "$sub" in
+  login)   cmd_login "$@" ;;
+  me)      cmd_me "$@" ;;
+  ls)      cmd_ls "$@" ;;
+  tree)    cmd_tree "$@" ;;
+  search)  cmd_search "$@" ;;
+  read)    cmd_read "$@" ;;
+  create)  cmd_create "$@" ;;
+  update)  cmd_update "$@" ;;
+  move)    cmd_move "$@" ;;
+  rename)  cmd_rename "$@" ;;
+  trash)   cmd_trash "$@" ;;
+  restore) cmd_restore "$@" ;;
+  versions) cmd_versions "$@" ;;
+  url)     cmd_url "$@" ;;
+  raw)     cmd_raw "$@" ;;
+  -h|--help|help) usage ;;
+  *) echo "ladocs: unknown command: $sub" >&2; usage >&2; exit 1 ;;
+esac
