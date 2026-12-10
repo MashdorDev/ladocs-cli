@@ -379,8 +379,13 @@ cmd_create() {
     child_id=$(api_post "/documents/$parent/children/" "$(jq -n --arg t "$title" '{title:$t}')" | jq -r '.id // empty')
     [[ -n "$child_id" ]] || return "$LADOCS_HANDLED_EXIT"
     if [[ -s "$content_file" ]]; then
-      api_put "/documents/$child_id/content/" "$(jq -n --rawfile c "$content_file" '{content:$c}')" >/dev/null || return $?
-      _verify_write "$child_id" "$(cat "$content_file")" || return $?
+      # The page exists from here on: on a failed write, say which one, so a
+      # retry runs `update` on it instead of making a duplicate.
+      if ! api_put "/documents/$child_id/content/" "$(jq -n --rawfile c "$content_file" '{content:$c}')" >/dev/null ||
+         ! _verify_write "$child_id" "$(cat "$content_file")"; then
+        echo "ladocs create: page $child_id was made but its content did not save; retry with: ladocs update $child_id" >&2
+        return "$LADOCS_HANDLED_EXIT"
+      fi
     fi
     echo "$child_id"
     return 0
