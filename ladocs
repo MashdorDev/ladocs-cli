@@ -52,7 +52,7 @@ then the environment:
   LADOCS_OIDC_ISSUER   the OIDC provider Docs signs in with, e.g. https://auth.example.com
   LADOCS_CLIENT_ID     an OIDC client with the device flow enabled
   LADOCS_CLIENT_SECRET its secret (Docs introspects with the same client)
-  LASUITE_S2S_TOKEN    only needed by 'create' (create-for-owner)
+  LASUITE_S2S_TOKEN    only needed by 'create' without a PARENT_ID (create-for-owner)
   LADOCS_SSH_HOST      only for 'versions' and 'restore DOC VERSION', e.g. root@docs-host
   LADOCS_SSH_KEY       optional SSH key for that host
   LADOCS_BACKEND_CONTAINER  backend container name (default: lasuite-backend)
@@ -366,6 +366,30 @@ cmd_create() {
   local content_file
   content_file=$(mktemp "$_BODY_DIR/content.XXXXXX")
   cat > "$content_file"
+  # Without the server-to-server token, a page can still be made under a parent
+  # with the person's own token, through the external API's children action
+  # (the one `tree` reads with). The page then belongs to that person, and the
+  # content goes in the way `update` writes it. Only a top-level page needs S2S.
+  if [[ -z "${LASUITE_S2S_TOKEN:-}" ]]; then
+    if [[ -z "$parent" ]]; then
+      echo "ladocs create: without LASUITE_S2S_TOKEN, give a PARENT_ID (top-level pages need the server token)" >&2
+      return 2
+    fi
+    local child_id
+    child_id=$(api_post "/documents/$parent/children/" "$(jq -n --arg t "$title" '{title:$t}')" | jq -r '.id // empty')
+    [[ -n "$child_id" ]] || return "$LADOCS_HANDLED_EXIT"
+    if [[ -s "$content_file" ]]; then
+      # The page exists from here on: on a failed write, say which one, so a
+      # retry runs `update` on it instead of making a duplicate.
+      if ! api_put "/documents/$child_id/content/" "$(jq -n --rawfile c "$content_file" '{content:$c}')" >/dev/null ||
+         ! _verify_write "$child_id" "$(cat "$content_file")"; then
+        echo "ladocs create: page $child_id was made but its content did not save; retry with: ladocs update $child_id" >&2
+        return "$LADOCS_HANDLED_EXIT"
+      fi
+    fi
+    echo "$child_id"
+    return 0
+  fi
   # create-for-owner needs the owner's OIDC sub and email. Docs' users/me does
   # not return the sub, so ask the provider's userinfo with the same token
   # rather than keeping a copy of either in the config.
