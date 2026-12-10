@@ -38,7 +38,7 @@ Commands that need more than that:
 
 | Command | Needs |
 |---|---|
-| `create` | `LASUITE_S2S_TOKEN`, Docs' server-to-server token for `create-for-owner` |
+| `create` without a parent | `LASUITE_S2S_TOKEN`, Docs' server-to-server token for `create-for-owner`. With a `PARENT_ID`, `create` uses your own token and the `children` action instead |
 | `update` | `PUT /documents/{id}/content/`, which upstream Docs does not have yet. It is in [MashdorDev/docs#1](https://github.com/MashdorDev/docs/pull/1) |
 | `versions` (Docs 6.x), `restore DOC VERSION` | `LADOCS_SSH_HOST`: SSH access to the Docs host, where they run in the backend container's Django shell |
 
