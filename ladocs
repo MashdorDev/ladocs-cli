@@ -76,6 +76,11 @@ for v in LADOCS_URL LADOCS_OIDC_ISSUER LADOCS_CLIENT_ID LADOCS_CLIENT_SECRET; do
     exit 2
   fi
 done
+# Without jq every token read comes back empty, which looks like a dead sign-in.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "ladocs: jq is missing or not on PATH. Install it (Windows: winget install jqlang.jq) and open a new terminal." >&2
+  exit 2
+fi
 LADOCS_URL="${LADOCS_URL%/}"
 LADOCS_OIDC_ISSUER="${LADOCS_OIDC_ISSUER%/}"
 BASE="$LADOCS_URL/external_api/v1.0"
@@ -121,7 +126,7 @@ _save_tokens() {
   chmod 600 "$tmp"
   jq --argjson now "$(_now)" --arg rt "$old_rt" --arg te "$token_endpoint" \
     '{access_token, refresh_token: (.refresh_token // $rt), expires_at: ($now + (.expires_in // 300)), token_endpoint: $te}' \
-    <<<"$resp" >"$tmp"
+    <<<"$resp" >"$tmp" || { rm -f "$tmp"; return 1; }  # set -e is off under `_refresh ||`
   mv -f "$tmp" "$TOKEN_FILE"
 }
 
@@ -131,14 +136,14 @@ _refresh() {
   te=$(jq -r '.token_endpoint // empty' "$TOKEN_FILE")
   [[ -n "$rt" && -n "$te" ]] || return 1
   resp=$(curl -sS --max-time 30 -X POST "$te" \
-    -d grant_type=refresh_token "${client_auth[@]}" --data-urlencode "refresh_token=$rt") || return 1
+    -d grant_type=refresh_token "${client_auth[@]}" --data-urlencode "refresh_token=$rt") || return 2
   _save_tokens "$resp" "$te"
 }
 
 # Prints a valid access token. $1, when given, is a token the server just
 # rejected: refresh even if it has not reached its expiry yet.
 _access_token() {
-  local rejected="${1:-}" tok exp
+  local rejected="${1:-}" tok exp rc=0
   if [[ ! -r "$TOKEN_FILE" ]]; then
     echo "ladocs: not signed in. Run: ladocs login" >&2
     return "$LADOCS_HANDLED_EXIT"
@@ -153,9 +158,14 @@ _access_token() {
   if [[ -n "$tok" && "$tok" != "$rejected" && "$exp" -gt $(($(_now) + 60)) ]]; then
     _unlock; printf '%s' "$tok"; return 0
   fi
-  if ! _refresh; then
+  _refresh || rc=$?
+  if ((rc != 0)); then
     _unlock
-    echo "ladocs: the sign-in has expired or was revoked. Run: ladocs login" >&2
+    if ((rc == 2)); then
+      echo "ladocs: could not reach the sign-in server to renew the token. Try again later." >&2
+    else
+      echo "ladocs: the sign-in has expired or was revoked. Run: ladocs login" >&2
+    fi
     return "$LADOCS_HANDLED_EXIT"
   fi
   _unlock
@@ -192,7 +202,7 @@ _req() {
     code=${out##*$'\n'}; out=${out%$'\n'*}
   done
   if [[ "$code" != 2* ]]; then
-    echo "ladocs: HTTP $code on $what" >&2
+    echo "ladocs: HTTP $code on $what ($LADOCS_URL)" >&2
     # impress puts the reason in .detail; anything non-JSON (a Cloudflare page,
     # an HTML login redirect) falls through to the raw first lines.
     jq -r '.detail // .message // empty' <<<"$out" 2>/dev/null >&2 || head -c 300 <<<"$out" >&2
