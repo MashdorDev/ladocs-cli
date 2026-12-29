@@ -76,6 +76,11 @@ for v in LADOCS_URL LADOCS_OIDC_ISSUER LADOCS_CLIENT_ID LADOCS_CLIENT_SECRET; do
     exit 2
   fi
 done
+# Without jq every token read comes back empty, which looks like a dead sign-in.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "ladocs: jq is missing or not on PATH. Install it (Windows: winget install jqlang.jq) and open a new terminal." >&2
+  exit 2
+fi
 LADOCS_URL="${LADOCS_URL%/}"
 LADOCS_OIDC_ISSUER="${LADOCS_OIDC_ISSUER%/}"
 BASE="$LADOCS_URL/external_api/v1.0"
@@ -110,35 +115,50 @@ _lock() {
 }
 _unlock() { rmdir "$TOKEN_FILE.lock" 2>/dev/null || true; }
 
+# Compares the text, not jq -e's exit code: jq 1.6 exits 0 on an empty reply.
+_has_token() { [[ -n "$(jq -r '.access_token // empty' <<<"$1" 2>/dev/null)" ]]; }
+
 # $1 = token endpoint response. Writes atomically; keeps the old refresh token
-# if the response did not carry a new one.
+# if the response did not carry a new one. Returns 1 when the response has no
+# token, 4 when it could not be saved.
 _save_tokens() {
   local resp="$1" token_endpoint="$2" old_rt="" tmp
-  jq -e '.access_token' >/dev/null 2>&1 <<<"$resp" || return 1
+  _has_token "$resp" || return 1
   [[ -r "$TOKEN_FILE" ]] && old_rt=$(jq -r '.refresh_token // ""' "$TOKEN_FILE")
   mkdir -p "$(dirname "$TOKEN_FILE")"
-  tmp=$(mktemp "$TOKEN_FILE.XXXXXX")
+  tmp=$(mktemp "$TOKEN_FILE.XXXXXX") || return 4
   chmod 600 "$tmp"
   jq --argjson now "$(_now)" --arg rt "$old_rt" --arg te "$token_endpoint" \
     '{access_token, refresh_token: (.refresh_token // $rt), expires_at: ($now + (.expires_in // 300)), token_endpoint: $te}' \
-    <<<"$resp" >"$tmp"
-  mv -f "$tmp" "$TOKEN_FILE"
+    <<<"$resp" >"$tmp" && [[ -s "$tmp" ]] && mv -f "$tmp" "$TOKEN_FILE" ||
+    { rm -f "$tmp"; return 4; }  # set -e is off under `_refresh ||`
 }
 
+# Returns 1 when the sign-in is over, 2 when the server is unreachable, 3 when
+# it answered with anything else (a proxy's error page), 4 from _save_tokens, 5
+# when it refused the client id or secret.
 _refresh() {
-  local rt te resp
+  local rt te resp rc=0
   rt=$(jq -r '.refresh_token // empty' "$TOKEN_FILE")
   te=$(jq -r '.token_endpoint // empty' "$TOKEN_FILE")
   [[ -n "$rt" && -n "$te" ]] || return 1
   resp=$(curl -sS --max-time 30 -X POST "$te" \
-    -d grant_type=refresh_token "${client_auth[@]}" --data-urlencode "refresh_token=$rt") || return 1
-  _save_tokens "$resp" "$te"
+    -d grant_type=refresh_token "${client_auth[@]}" --data-urlencode "refresh_token=$rt") || return 2
+  _save_tokens "$resp" "$te" || rc=$?
+  ((rc == 1)) || return "$rc"
+  _REFRESH_ERROR=$(jq -r '.error // empty' <<<"$resp" 2>/dev/null || true)
+  # Older Pocket ID versions put a sentence in .error instead of invalid_grant.
+  case "$_REFRESH_ERROR" in
+    invalid_grant|access_denied|*[Rr]"efresh token"*) return 1 ;;
+    invalid_client|unauthorized_client) return 5 ;;
+    *) return 3 ;;
+  esac
 }
 
 # Prints a valid access token. $1, when given, is a token the server just
 # rejected: refresh even if it has not reached its expiry yet.
 _access_token() {
-  local rejected="${1:-}" tok exp
+  local rejected="${1:-}" tok exp rc=0
   if [[ ! -r "$TOKEN_FILE" ]]; then
     echo "ladocs: not signed in. Run: ladocs login" >&2
     return "$LADOCS_HANDLED_EXIT"
@@ -153,9 +173,16 @@ _access_token() {
   if [[ -n "$tok" && "$tok" != "$rejected" && "$exp" -gt $(($(_now) + 60)) ]]; then
     _unlock; printf '%s' "$tok"; return 0
   fi
-  if ! _refresh; then
+  _refresh || rc=$?
+  if ((rc != 0)); then
     _unlock
-    echo "ladocs: the sign-in has expired or was revoked. Run: ladocs login" >&2
+    case "$rc" in
+      2) echo "ladocs: could not reach the sign-in server to renew the token. Try again later." >&2 ;;
+      3) echo "ladocs: the sign-in server did not answer properly${_REFRESH_ERROR:+ ($_REFRESH_ERROR)}, so the token was not renewed. The sign-in is kept; try again in a minute." >&2 ;;
+      4) echo "ladocs: could not save the renewed token to $TOKEN_FILE" >&2 ;;
+      5) echo "ladocs: the sign-in server refused the client id or secret in $AUTH_FILE ($_REFRESH_ERROR). Update them there; signing in again will not help." >&2 ;;
+      *) echo "ladocs: the sign-in has expired or was revoked. Run: ladocs login" >&2 ;;
+    esac
     return "$LADOCS_HANDLED_EXIT"
   fi
   _unlock
@@ -192,7 +219,7 @@ _req() {
     code=${out##*$'\n'}; out=${out%$'\n'*}
   done
   if [[ "$code" != 2* ]]; then
-    echo "ladocs: HTTP $code on $what" >&2
+    echo "ladocs: HTTP $code on $what ($LADOCS_URL)" >&2
     # impress puts the reason in .detail; anything non-JSON (a Cloudflare page,
     # an HTML login redirect) falls through to the raw first lines.
     jq -r '.detail // .message // empty' <<<"$out" 2>/dev/null >&2 || head -c 300 <<<"$out" >&2
@@ -284,7 +311,7 @@ cmd_login() {
     poll=$(curl -sS --max-time 30 -X POST "$tok_ep" \
       -d "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
       "${client_auth[@]}" --data-urlencode "device_code=$device_code") || continue
-    if jq -e '.access_token' >/dev/null 2>&1 <<<"$poll"; then
+    if _has_token "$poll"; then
       _lock || return 1
       rc=0; _save_tokens "$poll" "$tok_ep" || rc=$?
       _unlock
@@ -293,7 +320,7 @@ cmd_login() {
       cmd_me
       return 0
     fi
-    err=$(jq -r '.error // empty' <<<"$poll")
+    err=$(jq -r '.error // empty' <<<"$poll" 2>/dev/null || true)
     case "$err" in
       authorization_pending) ;;
       slow_down) interval=$((interval + 5)) ;;
@@ -425,7 +452,7 @@ _backend_shell() {  # $1 = DOC_ID, exported as LADOCS_DOC_ID; python source on s
     return 1
   fi
   if [[ -z "${LADOCS_SSH_HOST:-}" ]]; then
-    echo "ladocs: this command runs on the Docs host over SSH; set LADOCS_SSH_HOST (e.g. root@docs-host)" >&2
+    echo "ladocs: this command runs on the server of $LADOCS_URL over SSH; set LADOCS_SSH_HOST (e.g. root@docs-host) in $AUTH_FILE" >&2
     return "$LADOCS_HANDLED_EXIT"
   fi
   local ssh_key=()
